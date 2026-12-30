@@ -36,7 +36,7 @@ Returns a `Browser`: Playwright's `Browser`, with pages in a normal profile. The
 | Member | What it does |
 | --- | --- |
 | `new_page()` | Opens a page in the launch's profile. The first call returns the blank page the browser opened with. Passing options raises `ConfigurationError`. Pass them to `launch()` instead. |
-| `new_context(**options)` | Opens an off-the-record context, as Playwright's `Browser.new_context()` does. Sites can tell it from a normal profile. |
+| `new_context(**options)` | Opens an off-the-record context, as Playwright's `Browser.new_context()` does. Sites can tell it from a normal profile. Its `proxy` takes the forms `launch()` takes and applies to this context alone ([One proxy per context](/guides/proxies#one-proxy-per-context)). |
 | `contexts` | The launch's profile first, then each context from `new_context()`. |
 | `pages` | The pages open in the launch's profile. |
 | `close(**options)` | Closes the browser, which deletes its profile, and stops the driver and the virtual display. A second call does nothing. |

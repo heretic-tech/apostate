@@ -30,7 +30,7 @@ Under Patchright and Playwright these members differ from Playwright's:
 | Member | What it does |
 | --- | --- |
 | `newPage()` | Opens a page in the launch's profile. The first call returns the blank page the browser opened with. Passing options throws `TypeError`. Pass them to `launch()` instead. |
-| `newContext(options)` | Opens an off-the-record context, as Playwright does. Sites can tell it from a normal profile. |
+| `newContext(options)` | Opens an off-the-record context, as Playwright does. Sites can tell it from a normal profile. Its `proxy` takes the forms `launch()` takes and applies to this context alone ([One proxy per context](/guides/proxies#one-proxy-per-context)). |
 | `contexts()` | The launch's profile first, then each context from `newContext()`. |
 | `pages()` | The pages open in the launch's profile. |
 | `close()` | Closes the browser, which deletes its profile, and stops the virtual display. `await using` works too. |

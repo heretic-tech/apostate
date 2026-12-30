@@ -7,7 +7,8 @@ import {
 import {
   request as httpsRequest,
 } from "node:https";
-import { connect as connectSocket, isIP } from "node:net";
+import { createRequire } from "node:module";
+import { connect as connectSocket, createServer as createSocketServer, isIP } from "node:net";
 import {
   access,
   chmod,
@@ -3234,6 +3235,163 @@ function playwrightProxy(proxy) {
   return result;
 }
 
+// --- SOCKS5 relay -------------------------------------------------------------
+//
+// The browser holds one proxy credential, the launch's, and Playwright refuses
+// a SOCKS5 credential on a context: "Browser does not support socks5 proxy
+// authentication". So a context whose SOCKS5 proxy needs a login is pointed at
+// a port on 127.0.0.1, and the relay behind that port logs in and passes the
+// bytes through. Hostnames still go to the proxy to resolve, and UDP ASSOCIATE
+// still works: its reply names the proxy's own relay address, which the browser
+// then sends to directly. Mirrors python/apostate/_socks_relay.py.
+const SOCKS_CONNECT_TIMEOUT_MS = 30000;
+const SOCKS_GENERAL_FAILURE = Buffer.from([5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+
+// Reads exact byte counts from a socket, and leaves what follows in it.
+function socketReader(socket) {
+  let failure = null;
+  let wake = null;
+  const stir = () => { wake?.(); };
+  const fail = (error) => {
+    failure ??= error ?? new Error("the connection closed");
+    stir();
+  };
+  socket.on("readable", stir);
+  socket.on("error", fail);
+  socket.on("close", () => fail(null));
+  socket.on("end", () => fail(null));
+  return async (length) => {
+    if (length === 0) return Buffer.alloc(0);
+    for (;;) {
+      const chunk = socket.read(length);
+      // At the end of a stream read() returns what is left, however short.
+      if (chunk !== null && chunk.length === length) return chunk;
+      if (failure) throw failure;
+      const { promise, resolve: next } = Promise.withResolvers();
+      wake = next;
+      await promise;
+    }
+  };
+}
+
+// The address and port of a SOCKS5 request or reply, as sent.
+async function readSocksAddress(read, kind) {
+  if (kind === 3) {
+    const length = await read(1);
+    return Buffer.concat([length, await read(length[0] + 2)]);
+  }
+  if (kind !== 1 && kind !== 4) throw new Error(`unknown SOCKS5 address type ${kind}`);
+  return read((kind === 1 ? 4 : 16) + 2);
+}
+
+function socksAddressBytes(text) {
+  if (isIP(text) === 4) return [1, Buffer.from(text.split(".").map(Number))];
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(text);
+  if (mapped) return socksAddressBytes(mapped[1]);
+  const [head, tail] = text.split("%")[0].split("::").map((part) => part.split(":").filter(Boolean));
+  const groups = tail === undefined ? head : [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail];
+  return [4, Buffer.from(groups.flatMap((group) => {
+    const value = Number.parseInt(group, 16);
+    return [value >> 8, value & 255];
+  }))];
+}
+
+async function serveSocksRelay(client, upstream, login) {
+  const readClient = socketReader(client);
+  const [, count] = await readClient(2);
+  if ((await readClient(count)).includes(0)) {
+    client.write(Buffer.from([5, 0]));
+  } else {
+    // The browser offers only the launch's own login. It is not this proxy's,
+    // so accept it and pass nothing of it on.
+    client.write(Buffer.from([5, 2]));
+    await readClient((await readClient(2))[1]);
+    await readClient((await readClient(1))[0]);
+    client.write(Buffer.from([1, 0]));
+  }
+  const head = await readClient(4);
+  const request = Buffer.concat([head, await readSocksAddress(readClient, head[3])]);
+  const proxy = connectSocket({ ...upstream, noDelay: true });
+  client.once("close", () => proxy.destroy());
+  proxy.once("close", () => client.destroySoon());
+  const readProxy = socketReader(proxy);
+  const timer = setTimeout(() => proxy.destroy(new Error("the proxy did not answer")), SOCKS_CONNECT_TIMEOUT_MS);
+  try {
+    proxy.write(Buffer.from([5, 1, 2]));
+    if (!(await readProxy(2)).equals(Buffer.from([5, 2]))) throw new Error("the proxy does not take a SOCKS5 username and password");
+    proxy.write(login);
+    if ((await readProxy(2))[1] !== 0) throw new Error("the proxy refused the login");
+  } catch {
+    client.end(SOCKS_GENERAL_FAILURE);
+    proxy.destroy();
+    return;
+  } finally {
+    clearTimeout(timer);
+  }
+  proxy.write(request);
+  const reply = await readProxy(4);
+  let address = await readSocksAddress(readProxy, reply[3]);
+  if (reply[3] !== 3 && address.subarray(0, -2).every((byte) => byte === 0)) {
+    // RFC 1928's "same host as the proxy". The browser would read that as this
+    // relay, so name the proxy.
+    const [kind, bytes] = socksAddressBytes(proxy.remoteAddress);
+    reply[3] = kind;
+    address = Buffer.concat([bytes, address.subarray(-2)]);
+  }
+  client.write(Buffer.concat([reply, address]));
+  for (const socket of [client, proxy]) socket.removeAllListeners("readable");
+  client.pipe(proxy);
+  proxy.pipe(client);
+}
+
+async function startSocksRelay(server, { username, password }) {
+  const names = [username, password].map((item) => Buffer.from(item, "utf8"));
+  if (names.some((item) => item.length > 255)) {
+    throw new TypeError("a SOCKS5 username or password is at most 255 bytes of UTF-8.");
+  }
+  const login = Buffer.concat([Buffer.from([1]), ...names.flatMap((item) => [Buffer.from([item.length]), item])]);
+  const parsed = new URL(server);
+  const upstream = { host: parsed.hostname.replace(/^\[|\]$/g, ""), port: Number(parsed.port || 1080) };
+  const clients = new Set();
+  const listener = createSocketServer({ noDelay: true, allowHalfOpen: true }, (client) => {
+    clients.add(client);
+    client.on("error", () => client.destroy());
+    client.once("close", () => clients.delete(client));
+    serveSocksRelay(client, upstream, login).catch(() => client.destroy());
+  });
+  const { promise, resolve: listening, reject } = Promise.withResolvers();
+  listener.once("error", reject);
+  listener.listen(0, "127.0.0.1", listening);
+  await promise;
+  // Never the reason this process stays alive.
+  listener.unref();
+  return {
+    url: `socks5://127.0.0.1:${listener.address().port}`,
+    close() {
+      listener.close();
+      for (const client of clients) client.destroy();
+    },
+  };
+}
+
+// The driver's proxy for one context, and the relay it runs through, if any. A
+// context takes the forms launch() takes. The launch envelope holds one
+// credential for the whole browser, so a context's SOCKS5 login cannot go there.
+async function contextProxy(value) {
+  const server = typeof value === "string" ? value : value?.server;
+  // Playwright's own shorthand, "host:port", has no credential to handle.
+  if (typeof server !== "string" || !server.includes("://")) return { proxy: value, relay: null };
+  const options = typeof value === "string" ? {} : value;
+  const url = options.username || options.password ? normalizeProxy(value) : server;
+  const credentials = launchProxyCredentials(url);
+  if (credentials === null) return { proxy: typeof value === "string" ? { server } : value, relay: null };
+  const { username: _username, password: _password, ...rest } = options;
+  const endpoint = proxyEndpoint(url);
+  if (!endpoint.startsWith("socks5://")) return { proxy: { ...rest, server: endpoint, ...credentials }, relay: null };
+  const relay = await startSocksRelay(endpoint, credentials);
+  return { proxy: { ...rest, server: relay.url }, relay };
+}
+
 // The window sets the viewport unless the caller names one. A driver's default
 // viewport reports geometry no machine has: Playwright's gives screen == inner
 // == avail at a devicePixelRatio of 1, and Puppeteer's an inner viewport larger
@@ -3264,6 +3422,7 @@ function temporaryProfileBrowser(context, display) {
   const closeContext = context.close.bind(context);
   let startPage = true;
   let closed = false;
+  const relays = new Set();
   const own = {
     // The first page is the blank one the browser opened with.
     async newPage(options) {
@@ -3277,8 +3436,27 @@ function temporaryProfileBrowser(context, display) {
       }
       return context.newPage();
     },
-    newContext(options = {}) {
-      return browser.newContext(windowViewport(options));
+    // `proxy` takes what launch() takes, a SOCKS5 login included, and applies
+    // to this context alone.
+    async newContext(options = {}) {
+      if (!isObject(options) || options.proxy === undefined || options.proxy === null) {
+        return browser.newContext(windowViewport(options));
+      }
+      const { proxy, relay } = await contextProxy(options.proxy);
+      if (!relay) return browser.newContext(windowViewport({ ...options, proxy }));
+      relays.add(relay);
+      const release = () => {
+        relays.delete(relay);
+        relay.close();
+      };
+      try {
+        const opened = await browser.newContext(windowViewport({ ...options, proxy }));
+        opened.once("close", release);
+        return opened;
+      } catch (error) {
+        release();
+        throw error;
+      }
     },
     // This launch's profile first, then each context from newContext().
     contexts() {
@@ -3294,6 +3472,8 @@ function temporaryProfileBrowser(context, display) {
       try {
         await closeContext(options);
       } finally {
+        for (const relay of relays) relay.close();
+        relays.clear();
         await display?.stop();
       }
     },
@@ -3612,7 +3792,7 @@ async function launchWithDriver(options) {
   const common = {
     executablePath: binary,
     headless: prepared.config.headless,
-    args,
+    args: disableWindowFeatures(args, driver, options.ignoreDefaultArgs),
     env,
     ignoreDefaultArgs: ignoreDefaultArgsFor(options.ignoreDefaultArgs, prepared.config.args),
   };
@@ -3734,6 +3914,67 @@ export async function launchPersistentContext(userDataDir, options = {}) {
 // through Patchright the empty robustness level resolved; through Playwright,
 // same install and same code, it rejected NotSupportedError.
 const DISABLE_COMPONENT_UPDATE = "--disable-component-update";
+
+// Address bar dropdowns that Chromium 155 builds as web pages, preloaded for
+// every window. No page can see them, and an off-the-record context has a
+// window of its own. Measured on macos-arm64 155.0.8059.31, headless, one light
+// page per context: 202 MiB per context with them, 44 MiB without.
+const UNUSED_WINDOW_FEATURES = ["WebUIOmniboxPopup", "WebUIOmniboxAimPopup"];
+const DISABLED_FEATURES = /^disabledFeatures = (?:\(assistantMode\) => )?\[([^\]]*)\]\.filter\((?:Boolean|\(feature\) => feature((?: && feature !== "\w+")*))\)/;
+
+// The features a driver's source disables, or null for a form not known here.
+function parseDisabledFeatures(source) {
+  const start = source.indexOf("disabledFeatures = ");
+  if (start < 0) return null;
+  const match = DISABLED_FEATURES.exec(source.slice(start, start + 8192).replace(/\/\/[^\n]*/g, ""));
+  if (!match) return null;
+  const kept = [...(match[2] ?? "").matchAll(/"(\w+)"/g)].map(([, name]) => name);
+  const names = [];
+  for (const item of match[1].split(",").map((part) => part.trim())) {
+    if (/^"\w+"$/.test(item)) names.push(item.slice(1, -1));
+    else if (item && !item.startsWith("assistantMode ? ")) return null;
+  }
+  return names.filter((name) => !kept.includes(name));
+}
+
+const driverFeatures = new Map();
+// What an installed Playwright driver passes in --disable-features.
+function driverDisabledFeatures(driver) {
+  if (!driverFeatures.has(driver)) {
+    let names = null;
+    try {
+      let require = createRequire(import.meta.url);
+      let entry = require.resolve(driver);
+      if (!driver.endsWith("-core")) {
+        require = createRequire(entry);
+        entry = require.resolve(`${driver}-core`);
+      }
+      const source = ["coreBundle.js", "server/chromium/chromiumSwitches.js"]
+        .map((name) => join(dirname(entry), "lib", name)).find((path) => existsSync(path));
+      if (source) names = parseDisabledFeatures(readFileSyncNative(source, "utf8"));
+    } catch {
+      // Not on disk where a driver lives, so its list is unknown.
+    }
+    driverFeatures.set(driver, names);
+  }
+  return driverFeatures.get(driver);
+}
+
+// `args` with one --disable-features that also turns off the unused dropdowns.
+//
+// Chromium reads only the last --disable-features, so a second one drops the
+// driver's. This one carries the driver's list, the caller's and ours. The
+// driver's list changes between versions, and a wrong one would turn features on
+// or off that a page can see, so when it cannot be read `args` stands. Puppeteer
+// merges the caller's list into its own, so it needs only ours.
+function disableWindowFeatures(args, driver, ignored) {
+  const inherited = ignored === true || driver.kind === "puppeteer" ? [] : driverDisabledFeatures(driver.name);
+  if (inherited === null) return args;
+  const prefix = "--disable-features=";
+  const supplied = args.filter((item) => item.startsWith(prefix)).flatMap((item) => item.slice(prefix.length).split(","));
+  const names = new Set([...inherited, ...supplied, ...UNUSED_WINDOW_FEATURES].filter(Boolean));
+  return [...args.filter((item) => !item.startsWith(prefix)), `${prefix}${[...names].join(",")}`];
+}
 
 // Linux settings that, holding the value beside them, stop the unprivileged
 // user namespace Chromium's sandbox needs when it has no setuid helper.

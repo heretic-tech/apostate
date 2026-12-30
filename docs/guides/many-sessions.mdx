@@ -3,7 +3,7 @@ title: "Many sessions"
 description: "Run many browsers at once from Python or Node, with one machine and one proxy per browser, and what each browser costs in memory."
 ---
 
-One session is one browser. Every page in a browser shares its machine, its proxy and its storage, so run one browser for each account or job you keep apart.
+One session is one browser. Every page in a browser shares its machine, so run one browser for each account or job you keep apart. When only the IP address has to differ, [contexts](#contexts-instead-of-browsers) use less memory.
 
 ## One machine per browser
 
@@ -119,7 +119,7 @@ For sessions with fixed seeds and no stored profile, [`async_sessions.py`](https
 
 ## One proxy per browser
 
-`proxy` applies to the whole browser, so every page you open from it uses that exit. Before each launch, the package looks up the exit's location through that proxy and gives the persona its locale and timezone, so sessions behind different exits get different ones. When you know each exit's location, pass `locale` and `timezone` and the launch makes no lookup. [Proxies](/guides/proxies) covers proxy URLs and sticky exits.
+The `proxy` of a launch applies to every page of its profile. Before each launch, the package looks up the exit's location through that proxy and gives the persona its locale and timezone, so sessions behind different exits get different ones. When you know each exit's location, pass `locale` and `timezone` and the launch makes no lookup. [Proxies](/guides/proxies) covers proxy URLs and sticky exits.
 
 ## Memory
 
@@ -140,6 +140,23 @@ Memory per browser, each with one page open, headless, Windows persona, apostate
 On macOS the figure is the summed physical footprint that `footprint` reports for the browser's processes (7 per browser). On Linux it is the summed PSS from `/proc/PID/smaps_rollup` (9 to 11 processes per browser). Summed RSS counts shared pages once per process and reads 2.2 to 3.2 times higher. Ten browsers had launched and loaded example.com within 4.2 seconds on the Mac and 3.4 seconds in the container.
 
 A headed launch on a server adds its own Xvfb, 37 MiB at the default 3840x2160.
+
+## Contexts instead of browsers
+
+One browser can hold many contexts, each with [a proxy of its own](/guides/proxies#one-proxy-per-context). They share the browser's machine and are off-the-record.
+
+Memory per context, each with its own proxy and one page of plain text open, headless, Windows persona, Chromium 155.0.8059.31, measured 2026-12-30:
+
+| Host | Package | Contexts | Browser | Per context |
+| --- | --- | --- | --- | --- |
+| Apple M4 Max, macOS 26.6, 36 GiB | 0.5.1 | 25 | 355 MiB | 183 MiB |
+| | 0.5.2 | 100 | 215 MiB | 42 MiB |
+| Debian 13 container on that Mac, linux-arm64, no GPU | 0.5.1 | 25 | 371 MiB | 58 MiB |
+| | 0.5.2 | 100 | 323 MiB | 25 MiB |
+
+"Browser" is the browser with one page and no contexts. The figures are summed as in [Memory](#memory). A page with 0.9 MB of JavaScript, 800 elements and four images added 27 MiB per context on the Mac. Contexts share no cache, so each one downloads a page's files again.
+
+Close each context when its work is done. For many contexts, spread them over several browsers, because a browser that exits takes all of its contexts with it.
 
 ## Limits
 

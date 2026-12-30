@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
-import { createServer as createSocket } from "node:net";
+import { EventEmitter } from "node:events";
+import { createRequire } from "node:module";
+import { connect as connectSocks, createServer as createSocket } from "node:net";
 import { chmod, copyFile, cp, lstat, mkdir, readFile, readdir, readlink, symlink, writeFile } from "node:fs/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -10,6 +12,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as zlib from "node:zlib";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import {
   BinaryExtractionError,
   CATALOGUE_VERSION,
@@ -2186,6 +2189,136 @@ test("launches carry the first-run switches the Python package passes", async ()
     assert.ok(args.includes("--no-first-run"));
     assert.ok(args.includes("--no-default-browser-check"));
     await browser.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// A SOCKS5 proxy that takes only its own login and answers with the user's name.
+async function loginProxy() {
+  const users = [];
+  const server = createSocket((socket) => {
+    let step = 0;
+    let user = "";
+    socket.on("error", () => {});
+    socket.on("data", (data) => {
+      step += 1;
+      if (step === 1) socket.write(Buffer.from([5, data.subarray(2).includes(2) ? 2 : 255]));
+      else if (step === 2) {
+        user = data.subarray(2, 2 + data[1]).toString();
+        socket.write(Buffer.from([1, data.subarray(3 + data[1]).toString() === `pw-${user}` ? 0 : 1]));
+      } else if (step === 3) {
+        users.push(user);
+        // 0.0.0.0 is "the same host as the proxy".
+        socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0x12, 0x34]));
+      } else socket.end(`${user}:${data}`);
+    });
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  return { users, port: server.address().port, close: () => server.close() };
+}
+
+// What a browser reads back through a no-login SOCKS5 proxy: the reply, then the answer to "ping".
+function socksExchange(url, method = 0) {
+  return new Promise((done, fail) => {
+    const chunks = [];
+    let step = 0;
+    const socket = connectSocks(Number(new URL(url).port), "127.0.0.1", () => socket.write(Buffer.from([5, 1, method])));
+    const request = Buffer.concat([Buffer.from([5, 1, 0, 3, 9]), Buffer.from("site.test"), Buffer.from([0, 80])]);
+    socket.on("error", fail);
+    socket.on("data", (data) => {
+      step += 1;
+      if (step === 1 && method === 2) socket.write(Buffer.concat([Buffer.from([1, 1]), Buffer.from("L"), Buffer.from([1]), Buffer.from("S")]));
+      else if (step === (method === 2 ? 2 : 1)) socket.write(request);
+      else {
+        chunks.push(data);
+        if (chunks.length === 1 && data[1] === 0) socket.write("ping");
+      }
+    });
+    socket.on("close", () => done(Buffer.concat(chunks)));
+  });
+}
+
+test("newContext() sends each SOCKS5 login through a relay of its own", async () => {
+  // Playwright refuses a SOCKS5 login on a context, so what reaches the driver
+  // is a loopback proxy with no login.
+  const root = await mkdtemp(join(tmpdir(), "apostate-node-context-proxy-"));
+  const upstream = await loginProxy();
+  try {
+    const executable = join(root, "browser");
+    await writeFile(executable, "#!/bin/sh\nexit 0\n");
+    await chmod(executable, 0o755);
+    const contexts = [];
+    const browser = {
+      contexts: () => contexts,
+      async newContext(options) {
+        const context = Object.assign(new EventEmitter(), { options });
+        contexts.push(context);
+        return context;
+      },
+    };
+    const persistent = { browser: () => browser, pages: () => [], close: async () => {} };
+    const opened = await launch({
+      executablePath: executable, geoip: false, fingerprint: "host",
+      _driverModule: { chromium: { launch() {}, launchPersistentContext: async () => persistent } },
+    });
+    const server = `socks5://127.0.0.1:${upstream.port}`;
+    await opened.newContext({ proxy: server.replace("//", "//ann:pw-ann@") });
+    await opened.newContext({ proxy: { server, username: "bob", password: "pw-bob", bypass: "a.test" } });
+    await opened.newContext({ proxy: { server, username: "cat", password: "wrong" } });
+    await opened.newContext({ proxy: "http://u:p%40w@proxy.test:81" });
+    await opened.newContext({ proxy: { server: "proxy.test:81", username: "u" } });
+    const [ann, bob, cat, http, short] = contexts.map((context) => context.options.proxy);
+    assert.match(ann.server, /^socks5:\/\/127\.0\.0\.1:\d+$/);
+    assert.deepEqual(Object.keys(ann), ["server"]);
+    assert.equal(bob.bypass, "a.test");
+    assert.equal(bob.username, undefined);
+    assert.deepEqual(http, { server: "http://proxy.test:81", username: "u", password: "p@w" });
+    assert.deepEqual(short, { server: "proxy.test:81", username: "u" });
+    const answer = (await socksExchange(ann.server)).toString("latin1");
+    assert.equal(answer.slice(10), "ann:ping");
+    // The reply names the proxy where the proxy said "this host".
+    assert.equal(answer.slice(4, 8), "\x7f\0\0\x01");
+    // A browser launched with a login offers only that one, to every proxy.
+    assert.equal((await socksExchange(bob.server, 2)).toString("latin1").slice(10), "bob:ping");
+    assert.equal((await socksExchange(cat.server))[1], 1);
+    assert.deepEqual(upstream.users, ["ann", "bob"]);
+    await assert.rejects(opened.newContext({ proxy: `socks5://u:${"x".repeat(256)}@proxy.test:1080` }), /255 bytes/);
+
+    contexts[0].emit("close");
+    await assert.rejects(socksExchange(ann.server), /ECONNREFUSED/);
+    await opened.close();
+    await assert.rejects(socksExchange(bob.server), /ECONNREFUSED/);
+  } finally {
+    upstream.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the switch that drops unused address bar pages keeps the driver's own list", async () => {
+  // Chromium reads only the last --disable-features. The expected list is the
+  // one the installed Patchright writes, evaluated rather than parsed.
+  const require = createRequire(import.meta.url);
+  const core = createRequire(require.resolve("patchright")).resolve("patchright-core");
+  const source = await readFile(join(dirname(core), "lib", "coreBundle.js"), "utf8");
+  const start = source.indexOf("disabledFeatures = [");
+  const list = runInNewContext(`let ${source.slice(start, source.indexOf(";\n", start))}; disabledFeatures`);
+  const root = await mkdtemp(join(tmpdir(), "apostate-node-features-"));
+  try {
+    const executable = join(root, "browser");
+    await writeFile(executable, "#!/bin/sh\nexit 0\n");
+    await chmod(executable, 0o755);
+    const switches = async (options) => {
+      const fake = fakePlaywright();
+      await launch({ executablePath: executable, geoip: false, fingerprint: "host", _driverModule: fake.module, ...options });
+      return fake.launches[0].options.args.filter((arg) => arg.startsWith("--disable-features="));
+    };
+    const ours = ["WebUIOmniboxPopup", "WebUIOmniboxAimPopup"];
+    assert.deepEqual(await switches({ driver: "patchright", args: ["--disable-features=Mine"] }),
+      [`--disable-features=${[...list, "Mine", ...ours].join(",")}`]);
+    // An unknown driver's list cannot be read, so its switch is left alone.
+    assert.deepEqual(await switches({}), []);
+    assert.deepEqual(await switches({ ignoreDefaultArgs: true }), [`--disable-features=${ours.join(",")}`]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

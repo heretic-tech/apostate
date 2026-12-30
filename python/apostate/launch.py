@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import functools
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -17,6 +19,7 @@ from typing import Any, Callable, Mapping, NamedTuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from . import xvfb
+from ._socks_relay import SocksRelay
 from .binary import BinaryManager, ensure_binary, resolve_named_binary, target_platform
 from .config import (GEOIP_BUDGET_SECONDS, LaunchConfig, check_fingerprint_switches,
                      is_host_seed, translate_options)
@@ -180,6 +183,29 @@ def _proxy_credentials(value: str | Mapping[str, Any] | None) -> dict[str, str] 
     if too_long:
         raise ConfigurationError("proxy credentials must be at most 4096 bytes of UTF-8")
     return {"password": password, "username": username}
+
+
+def _context_proxy(value: Any) -> tuple[Any, SocksRelay | None]:
+    """The driver's ``proxy`` for one context, and the relay it runs through, if any.
+
+    A context takes the forms ``launch()`` takes. The launch envelope holds one
+    credential for the whole browser, so a context's SOCKS5 login cannot go
+    there, and the driver refuses it; see ``_socks_relay``.
+    """
+    server = value if isinstance(value, str) else value.get("server") if isinstance(value, Mapping) else None
+    # Playwright's own shorthand, "host:port", has no credential to handle.
+    if not isinstance(server, str) or "://" not in server:
+        return value, None
+    named = isinstance(value, Mapping) and (value.get("username") or value.get("password"))
+    credentials = _proxy_credentials(value if named else server)
+    if credentials is None:
+        return ({"server": server} if isinstance(value, str) else value), None
+    result = {**(value if isinstance(value, Mapping) else {}), **credentials,
+              "server": _proxy_server_arg(server.strip())}
+    if urlsplit(result["server"]).scheme != "socks5":
+        return result, None
+    relay = SocksRelay(result["server"], result.pop("username"), result.pop("password"))
+    return {**result, "server": relay.url}, relay
 
 
 def _geoip_dict(value: GeoIPResult | Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -678,6 +704,67 @@ def _ignore_default_args(requested: Any, args: Any) -> Any:
     return merged
 
 
+#: Address bar dropdowns that Chromium 155 builds as web pages, preloaded for
+#: every window. No page can see them, and an off-the-record context has a
+#: window of its own. Measured on macos-arm64 155.0.8059.31, headless, one
+#: light page per context: 202 MiB per context with them, 44 MiB without.
+_UNUSED_WINDOW_FEATURES = ("WebUIOmniboxPopup", "WebUIOmniboxAimPopup")
+
+_DISABLED_FEATURES = re.compile(
+    r"disabledFeatures = (?:\(assistantMode\) => )?\[([^\]]*)\]"
+    r"\.filter\((?:Boolean|\(feature\) => feature((?: && feature !== \"\w+\")*))\)")
+
+
+def _parse_disabled_features(source: str) -> list[str] | None:
+    """The features a driver's source disables, or ``None`` for a form not known here."""
+    start = source.find("disabledFeatures = ")
+    if start < 0:
+        return None
+    match = _DISABLED_FEATURES.match(re.sub(r"//[^\n]*", "", source[start:start + 8192]))
+    if match is None:
+        return None
+    names = []
+    for item in (part.strip() for part in match[1].split(",")):
+        if re.fullmatch(r'"\w+"', item):
+            names.append(item[1:-1])
+        elif item and not item.startswith("assistantMode ? "):
+            return None
+    kept = re.findall(r'"(\w+)"', match[2] or "")
+    return [name for name in names if name not in kept]
+
+
+@functools.lru_cache(maxsize=None)
+def _driver_disabled_features(driver: str) -> tuple[str, ...] | None:
+    """What the installed *driver* passes in ``--disable-features``."""
+    try:
+        spec = importlib.util.find_spec(driver)
+        library = Path(spec.submodule_search_locations[0], "driver", "package", "lib")
+        for name in ("coreBundle.js", "server/chromium/chromiumSwitches.js"):
+            if (library / name).is_file():
+                names = _parse_disabled_features((library / name).read_text(encoding="utf-8"))
+                return None if names is None else tuple(names)
+    except (AttributeError, ImportError, IndexError, OSError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _disable_window_features(args: list[str], driver: str | None, ignored: Any) -> list[str]:
+    """*args* with one ``--disable-features`` that also turns off the unused dropdowns.
+
+    Chromium reads only the last ``--disable-features``, so a second one drops
+    the driver's. This one carries the driver's list, the caller's and ours. The
+    driver's list changes between versions, and a wrong one would turn features
+    on or off that a page can see, so when it cannot be read *args* stands.
+    """
+    inherited = () if ignored is True else _driver_disabled_features(driver) if driver else None
+    if inherited is None:
+        return args
+    prefix = "--disable-features="
+    supplied = [name for item in args if item.startswith(prefix) for name in item[len(prefix):].split(",")]
+    names = dict.fromkeys(filter(None, (*inherited, *supplied, *_UNUSED_WINDOW_FEATURES)))
+    return [*(item for item in args if not item.startswith(prefix)), prefix + ",".join(names)]
+
+
 #: Linux settings that, holding the value beside them, stop the unprivileged
 #: user namespace Chromium's sandbox needs when it has no setuid helper.
 _USERNS_BLOCKERS = (
@@ -726,7 +813,7 @@ def _sandbox_can_start(*, system: str | None = None, euid: int | None = None,
 
 
 def _persistent_options(plan: LaunchPlan, binary: Path, user_data_dir: str,
-                        options: Mapping[str, Any]) -> dict[str, Any]:
+                        options: Mapping[str, Any], driver: str | None = None) -> dict[str, Any]:
     """Playwright's ``launch_persistent_context`` options for *plan*.
 
     An empty *user_data_dir* asks the driver for a temporary profile, which it
@@ -743,6 +830,8 @@ def _persistent_options(plan: LaunchPlan, binary: Path, user_data_dir: str,
                           args=_native_args(plan, persistent=True), user_data_dir=user_data_dir)
     launch_options["ignore_default_args"] = _ignore_default_args(
         launch_options.get("ignore_default_args"), plan.config.args)
+    launch_options["args"] = _disable_window_features(
+        launch_options["args"], driver, launch_options["ignore_default_args"])
     # Set, not inherited: only host mode inherits the host's locale
     # environment. See _locale_environment.
     launch_options["env"] = _launch_environment(plan, launch_options.get("env"))
@@ -770,6 +859,7 @@ class _TemporaryProfileBrowser:
         self._display = display
         self._start_page = True
         self._closed = False
+        self._relays: set[SocksRelay] = set()
         # Hold a reference so the driver is not collected while the browser lives.
         self.apostate_driver = driver
         # Which driver started this, so a support conversation is possible.
@@ -818,6 +908,24 @@ class _TemporaryProfileBrowser:
             options["no_viewport"] = True
         return options
 
+    def _relayed(self, options: dict[str, Any]) -> tuple[dict[str, Any], SocksRelay | None]:
+        """``new_context()`` options, with a SOCKS5 login moved to a relay."""
+        options = self._context_options(options)
+        relay = None
+        if options.get("proxy") is not None:
+            options["proxy"], relay = _context_proxy(options["proxy"])
+        if relay is not None:
+            self._relays.add(relay)
+        return options, relay
+
+    def _release(self, relay: SocksRelay) -> None:
+        self._relays.discard(relay)
+        relay.close()
+
+    def _release_all(self) -> None:
+        for relay in list(self._relays):
+            self._release(relay)
+
 
 class Browser(_TemporaryProfileBrowser):
     """What ``launch()`` returns: Playwright's ``Browser``, with pages in a normal profile.
@@ -835,8 +943,21 @@ class Browser(_TemporaryProfileBrowser):
         return self._context.new_page() if page is None else page
 
     def new_context(self, **options: Any) -> Any:
-        """A new off-the-record context, which sites can tell from a normal profile."""
-        return self._context.browser.new_context(**self._context_options(options))
+        """A new off-the-record context, which sites can tell from a normal profile.
+
+        ``proxy`` takes what ``launch()`` takes, a SOCKS5 login included, and
+        applies to this context alone.
+        """
+        options, relay = self._relayed(options)
+        try:
+            context = self._context.browser.new_context(**options)
+        except BaseException:
+            if relay is not None:
+                self._release(relay)
+            raise
+        if relay is not None:
+            context.on("close", lambda *_: self._release(relay))
+        return context
 
     def close(self, **options: Any) -> None:
         """Close the browser, which deletes its profile, and stop its driver and display."""
@@ -846,6 +967,7 @@ class Browser(_TemporaryProfileBrowser):
         try:
             self._context.close(**options)
         finally:
+            self._release_all()
             try:
                 self.apostate_driver.stop()
             except Exception:
@@ -869,8 +991,21 @@ class AsyncBrowser(_TemporaryProfileBrowser):
         return await self._context.new_page() if page is None else page
 
     async def new_context(self, **options: Any) -> Any:
-        """A new off-the-record context, which sites can tell from a normal profile."""
-        return await self._context.browser.new_context(**self._context_options(options))
+        """A new off-the-record context, which sites can tell from a normal profile.
+
+        ``proxy`` takes what ``launch()`` takes, a SOCKS5 login included, and
+        applies to this context alone.
+        """
+        options, relay = self._relayed(options)
+        try:
+            context = await self._context.browser.new_context(**options)
+        except BaseException:
+            if relay is not None:
+                self._release(relay)
+            raise
+        if relay is not None:
+            context.on("close", lambda *_: self._release(relay))
+        return context
 
     async def close(self, **options: Any) -> None:
         """Close the browser, which deletes its profile, and stop its driver and display."""
@@ -880,6 +1015,7 @@ class AsyncBrowser(_TemporaryProfileBrowser):
         try:
             await self._context.close(**options)
         finally:
+            self._release_all()
             try:
                 await self.apostate_driver.stop()
             except Exception:
@@ -1123,7 +1259,7 @@ def launch(*, fingerprint: int | str | None = None, fingerprint_platform: str | 
     binary = _resolve_executable(binary_path, cache_dir=cache_dir, manifest=manifest,
                                  downloader=downloader)
     ensure_widevine(binary, cache_dir=cache_dir)
-    launch_options = _persistent_options(plan, binary, "", playwright_options)
+    launch_options = _persistent_options(plan, binary, "", playwright_options, selection.name)
     display = _virtual_display(plan, launch_options["env"])
     playwright, context = _start_persistent(selection, launch_options, display)
     return _with_diagnostics(Browser(context, playwright, selection.name, display), plan)
@@ -1206,7 +1342,7 @@ def launch_persistent_context(user_data_dir: str | Path, *, context_options: Map
     if options.get("user_data_dir") is not None:
         raise ConfigurationError("user_data_dir is the positional persistent-context path")
     launch_options = _persistent_options(plan, binary, str(path),
-                                         {**(context_options or {}), **options})
+                                         {**(context_options or {}), **options}, selection.name)
     display = _virtual_display(plan, launch_options["env"])
     playwright, context = _start_persistent(selection, launch_options, display)
     return _with_diagnostics(_own_driver(context, playwright, selection.name, display), plan)
@@ -1233,7 +1369,7 @@ async def launch_async(**options: Any) -> AsyncBrowser:
     binary = _resolve_executable(binary_path, cache_dir=cache_dir, manifest=manifest,
                                  downloader=downloader)
     ensure_widevine(binary, cache_dir=cache_dir)
-    launch_options = _persistent_options(plan, binary, "", options)
+    launch_options = _persistent_options(plan, binary, "", options, selection.name)
     display = _virtual_display(plan, launch_options["env"])
     playwright, context = await _start_persistent_async(selection, launch_options, display)
     return _with_diagnostics(AsyncBrowser(context, playwright, selection.name, display), plan)
@@ -1291,7 +1427,7 @@ async def launch_persistent_context_async(user_data_dir: str | Path, *, context_
                                  downloader=downloader)
     ensure_widevine(binary, cache_dir=cache_dir, user_data_dir=path)
     launch_options = _persistent_options(plan, binary, str(path),
-                                         {**(context_options or {}), **options})
+                                         {**(context_options or {}), **options}, selection.name)
     display = _virtual_display(plan, launch_options["env"])
     playwright, context = await _start_persistent_async(selection, launch_options, display)
     return _with_diagnostics(await _own_driver_async(context, playwright, selection.name, display), plan)

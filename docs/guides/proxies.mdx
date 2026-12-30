@@ -118,9 +118,55 @@ Before the browser starts, the package asks four GeoIP services where the exit i
 
 The lookup runs once, before launch. The browser keeps that locale and timezone until it closes.
 
-## One proxy per launch
+## One proxy per context
 
-`--proxy-server` is a browser switch, so every page of one launch goes through the same proxy. For a second exit, launch a second browser. [Many sessions](/guides/many-sessions) runs several at once.
+The `proxy` option of `launch()` applies to every page of the launch's own profile. A context from `new_context()` or `newContext()` takes a `proxy` of its own, in the same forms, and all its pages use that proxy. One headless browser can hold many contexts:
+
+<CodeGroup>
+```python Python
+from apostate import launch
+
+PROXIES = [
+    "socks5://user-1:pass@proxy.example:1080",
+    "socks5://user-2:pass@proxy.example:1080",
+    "http://user-3:pass@proxy.example:8080",
+]
+
+with launch(fingerprint=42, geoip=False) as browser:
+    for proxy in PROXIES:
+        context = browser.new_context(proxy=proxy)
+        page = context.new_page()
+        page.goto("https://api.ipify.org")
+        print(page.inner_text("body"))
+        context.close()
+```
+
+```javascript Node
+import { launch } from "@heretic-tech/apostate";
+
+const proxies = [
+  "socks5://user-1:pass@proxy.example:1080",
+  "socks5://user-2:pass@proxy.example:1080",
+  "http://user-3:pass@proxy.example:8080",
+];
+
+const browser = await launch({ fingerprint: 42, geoip: false });
+for (const proxy of proxies) {
+  const context = await browser.newContext({ proxy });
+  const page = await context.newPage();
+  await page.goto("https://api.ipify.org");
+  console.log(await page.innerText("body"));
+  await context.close();
+}
+await browser.close();
+```
+</CodeGroup>
+
+- **Machine.** All contexts of a browser present the same machine, and they are off-the-record ([new_context() is incognito](/known-gaps#new_context-is-incognito)). For separate machines, run [one browser per session](/guides/many-sessions).
+- **Locale and timezone.** The package looks up no exit for a context. Pass `locale` and `timezone_id` (`timezoneId` in Node) to the context when they must match its exit.
+- **SOCKS5 logins.** For a context whose SOCKS5 proxy has a login, the package listens on a random port of `127.0.0.1`, logs in to the proxy and passes the traffic through. The port closes with the context. While it is open, any program on the host can use the proxy through it. This needs package 0.5.2 or later and Patchright or Playwright as the driver.
+- **HTTP logins.** When the launch and a context both have a proxy login, the browser offers the launch's login to the context's HTTP proxy first. Leave the launch without a proxy to avoid this.
+- **Failures.** Behind a context's SOCKS5 login, a proxy that refuses the login and a proxy that does not answer both fail requests with `net::ERR_SOCKS_CONNECTION_FAILED`.
 
 ## Sticky and rotating exits
 

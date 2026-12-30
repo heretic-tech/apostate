@@ -5,6 +5,7 @@ import base64
 import contextlib
 import hashlib
 import importlib
+import importlib.util
 import http.server
 import io
 import json
@@ -14,6 +15,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import tarfile
 import tempfile
 import types
@@ -2225,6 +2227,178 @@ class LaunchErrorRedactionTests(unittest.TestCase):
                 self.assertNotIn("s3c", text)
                 self.assertIn("<redacted>@proxy.example", text)
                 self.assertIn("apostate: x", text)
+
+
+class _LoginProxy:
+    """A SOCKS5 proxy that takes only its own login and answers with the user's name."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, int, bytes]] = []
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def close(self) -> None:
+        self._listener.close()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                connection, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+
+    def _serve(self, connection: socket.socket) -> None:
+        with connection, connection.makefile("rb") as stream:
+            methods = stream.read(stream.read(2)[1])
+            if 2 not in methods:
+                connection.sendall(b"\x05\xff")
+                return
+            connection.sendall(b"\x05\x02")
+            user = stream.read(stream.read(2)[1]).decode()
+            password = stream.read(stream.read(1)[0]).decode()
+            if password != f"pw-{user}":
+                connection.sendall(b"\x01\x01")
+                return
+            connection.sendall(b"\x01\x00")
+            command, kind = stream.read(4)[1::2]
+            host = stream.read(stream.read(1)[0] if kind == 3 else 4)
+            stream.read(2)
+            self.requests.append((user, command, host))
+            # 0.0.0.0 is "the same host as the proxy".
+            connection.sendall(b"\x05\x00\x00\x01" + bytes(4) + b"\x12\x34")
+            if command == 1:
+                connection.sendall(user.encode() + b":" + stream.read(4))
+
+
+def _socks_exchange(url: str, *, command: int = 1, methods: bytes = b"\x00") -> bytes:
+    """What a browser reads back through the no-login SOCKS5 proxy at *url*."""
+    host, port = url.removeprefix("socks5://").split(":")
+    with socket.create_connection((host, int(port)), timeout=5) as connection, connection.makefile("rb") as stream:
+        connection.sendall(bytes([5, len(methods)]) + methods)
+        chosen = stream.read(2)[1]
+        if chosen == 2:
+            connection.sendall(b"\x01\x06launch\x06secret")
+            stream.read(2)
+        connection.sendall(b"\x05" + bytes([command]) + b"\x00\x03\x09site.test\x00\x50")
+        reply = stream.read(10)
+        if reply[1] != 0 or command != 1:
+            return reply
+        connection.sendall(b"ping")
+        return stream.read()
+
+
+class ContextProxyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.launch = importlib.import_module("apostate.launch")
+        self.proxy = _LoginProxy()
+        self.addCleanup(self.proxy.close)
+
+    def test_each_socks5_login_goes_through_a_relay_of_its_own(self) -> None:
+        # Playwright refuses a SOCKS5 login on a context, so what reaches the
+        # driver is a loopback proxy with no login.
+        server = f"socks5://127.0.0.1:{self.proxy.port}"
+        first, one = self.launch._context_proxy(server.replace("//", "//ann:pw-ann@"))
+        second, two = self.launch._context_proxy(
+            {"server": server, "username": "bob", "password": "pw-bob", "bypass": "a.test"})
+        self.addCleanup(one.close)
+        self.addCleanup(two.close)
+        self.assertEqual(first, {"server": one.url})
+        self.assertEqual(second, {"server": two.url, "bypass": "a.test"})
+        self.assertEqual(_socks_exchange(one.url), b"ann:ping")
+        self.assertEqual(_socks_exchange(two.url), b"bob:ping")
+        self.assertEqual(self.proxy.requests, [("ann", 1, b"site.test"), ("bob", 1, b"site.test")])
+
+    def test_the_launch_login_does_not_reach_a_context_proxy(self) -> None:
+        # A browser launched with a login offers only that one, to every proxy.
+        _, relay = self.launch._context_proxy(f"socks5://ann:pw-ann@127.0.0.1:{self.proxy.port}")
+        self.addCleanup(relay.close)
+        self.assertEqual(_socks_exchange(relay.url, methods=b"\x02"), b"ann:ping")
+
+    def test_a_udp_reply_that_means_the_proxy_names_the_proxy(self) -> None:
+        _, relay = self.launch._context_proxy(f"socks5://ann:pw-ann@127.0.0.1:{self.proxy.port}")
+        self.addCleanup(relay.close)
+        self.assertEqual(_socks_exchange(relay.url, command=3), b"\x05\x00\x00\x01\x7f\x00\x00\x01\x12\x34")
+
+    def test_a_refused_login_fails_the_request(self) -> None:
+        _, relay = self.launch._context_proxy(f"socks5://ann:wrong@127.0.0.1:{self.proxy.port}")
+        self.addCleanup(relay.close)
+        self.assertEqual(_socks_exchange(relay.url)[1], 1)
+        self.assertEqual(self.proxy.requests, [])
+
+    def test_proxies_that_need_no_relay_go_to_the_driver(self) -> None:
+        for given, expected in (
+                ("http://u:p%40w@proxy.test:80", {"server": "http://proxy.test:80", "username": "u", "password": "p@w"}),
+                ("socks5://proxy.test:1080", {"server": "socks5://proxy.test:1080"}),
+                ({"server": "proxy.test:80", "username": "u"}, {"server": "proxy.test:80", "username": "u"})):
+            with self.subTest(given=given):
+                self.assertEqual(self.launch._context_proxy(given), (expected, None))
+        with self.assertRaisesRegex(ConfigurationError, "255 bytes"):
+            self.launch._context_proxy(f"socks5://u:{'x' * 256}@proxy.test:1080")
+
+    def test_a_relay_closes_with_its_context_or_its_browser(self) -> None:
+        class Context:
+            def on(self, event: str, handler: Any) -> None:
+                self.closed = handler
+
+        opened: list[Context] = []
+        inner = types.SimpleNamespace(new_context=lambda **_: opened.append(Context()) or opened[-1])
+        browser = self.launch.Browser(types.SimpleNamespace(browser=inner, close=lambda: None),
+                                      types.SimpleNamespace(stop=lambda: None), "patchright", None)
+        for user in ("ann", "bob"):
+            browser.new_context(proxy=f"socks5://{user}:pw-{user}@127.0.0.1:{self.proxy.port}")
+        self.assertEqual(len(browser._relays), 2)
+        opened[0].closed()
+        self.assertEqual(len(browser._relays), 1)
+        left = next(iter(browser._relays)).url
+        browser.close()
+        self.assertEqual(browser._relays, set())
+        for _ in range(100):
+            try:
+                _socks_exchange(left)
+            except OSError:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("the relay still listens after the browser closed")
+
+
+class DisabledFeatureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.launch = importlib.import_module("apostate.launch")
+
+    def test_each_form_a_driver_writes_its_list_in(self) -> None:
+        for source, expected in (
+                ('const disabledFeatures = (assistantMode) => [\n  // [1] note\n  "A",\n  "B",\n'
+                 '  assistantMode ? "AutomationControlled" : ""\n].filter(Boolean);', ["A", "B"]),
+                ('var disabledFeatures, x;\n disabledFeatures = [\n "A",\n "B"\n ].filter(Boolean);', ["A", "B"]),
+                # Patchright leaves on what its filter names.
+                ('disabledFeatures = ["A", "B", "C"].filter((feature) => feature && feature !== "A" && feature !== "C");',
+                 ["B"]),
+                ('disabledFeatures = ["A", other].filter(Boolean);', None),
+                ('disabledFeatures = ["A"].concat(more);', None),
+                ("nothing here", None)):
+            with self.subTest(source=source):
+                self.assertEqual(self.launch._parse_disabled_features(source), expected)
+
+    def test_the_installed_driver_can_be_read(self) -> None:
+        # None would leave every context with the dropdowns' memory.
+        if importlib.util.find_spec("patchright") is None:
+            self.skipTest("patchright is not installed")
+        self.assertIn("PaintHolding", self.launch._driver_disabled_features("patchright"))
+
+    def test_the_switch_keeps_the_lists_it_replaces(self) -> None:
+        ours = ",".join(self.launch._UNUSED_WINDOW_FEATURES)
+        given = ["--a", "--disable-features=Mine,Theirs"]
+        with mock.patch.object(self.launch, "_driver_disabled_features", return_value=("Theirs",)):
+            self.assertEqual(self.launch._disable_window_features(given, "patchright", None),
+                             ["--a", f"--disable-features=Theirs,Mine,{ours}"])
+            # With every driver default ignored there is no driver list to keep.
+            self.assertEqual(self.launch._disable_window_features(["--a"], "patchright", True),
+                             ["--a", f"--disable-features={ours}"])
+        with mock.patch.object(self.launch, "_driver_disabled_features", return_value=None):
+            self.assertEqual(self.launch._disable_window_features(given, "patchright", None), given)
 
 
 class ProxyCredentialTests(unittest.TestCase):
